@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>מנתח דיבור והערות למלל</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="site-header no-print">
+    <div class="container">
+      <h1>מנתח דיבור והערות למלל</h1>
+      <p class="subtitle">
+        ניתוח אוטומטי של טון, התמשכות דיבור והפסקות, וקצב — ישירות בדפדפן, ללא התקנה וללא מפתחות API.
+      </p>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="card no-print" aria-labelledby="form-heading">
+      <div class="card-header">
+        <h2 id="form-heading">העלאת הקלטה ומלל</h2>
+        <button type="button" id="demo-btn" class="btn btn-secondary">טען דוגמה לבדיקה</button>
+      </div>
+
+      <form id="analyzer-form" novalidate>
+        <div class="field">
+          <label for="audio-file">קובץ הקלטה (MP3, WAV, OGG, M4A): <span aria-hidden="true">*</span></label>
+          <input type="file" id="audio-file" name="audioFile" accept="audio/*" required aria-describedby="audio-help">
+          <span id="audio-help" class="hint">הקובץ מעובד מקומית בדפדפן ואינו נשלח לשום שרת.</span>
+          <audio id="audio-preview" controls hidden></audio>
+        </div>
+
+        <div class="field">
+          <label for="transcript-file">טעינת קובץ מלל (.txt) — אופציונלי:</label>
+          <input type="file" id="transcript-file" name="transcriptFile" accept=".txt,text/plain">
+        </div>
+
+        <div class="field">
+          <label for="transcript-text">המלל של השיחה (אפשר להדביק כאן ישירות):</label>
+          <textarea
+            id="transcript-text"
+            name="transcriptText"
+            rows="6"
+            placeholder="הדביקו כאן את המלל של השיחה (רצוי כל משפט או שורה בשורה נפרדת)..."
+          ></textarea>
+        </div>
+
+        <fieldset class="field radio-group">
+          <legend>איך להציג את התוצאה?</legend>
+          <div class="radio-option">
+            <input type="radio" id="mode-inline" name="mode" value="inline" checked>
+            <label for="mode-inline">המלל עם ההערות משולבות בתוכו</label>
+          </div>
+          <div class="radio-option">
+            <input type="radio" id="mode-notes" name="mode" value="notes">
+            <label for="mode-notes">רשימת הערות נפרדת למלל</label>
+          </div>
+          <div class="radio-option">
+            <input type="radio" id="mode-both" name="mode" value="both">
+            <label for="mode-both">שניהם יחד</label>
+          </div>
+        </fieldset>
+
+        <div id="status-msg" class="status" role="status" aria-live="polite" hidden></div>
+
+        <div class="actions">
+          <button type="submit" id="analyze-btn" class="btn btn-primary">נתח את ההקלטה</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="results" class="card results-card" aria-labelledby="results-heading" aria-live="polite" hidden>
+      <div class="results-header">
+        <div>
+          <h2 id="results-heading">דוח ניתוח דיבור</h2>
+          <p id="report-meta" class="hint"></p>
+        </div>
+        <div class="results-actions no-print">
+          <button type="button" id="copy-btn" class="btn btn-secondary">העתק טקסט</button>
+          <button type="button" id="pdf-btn" class="btn btn-primary">שמירה כ-PDF</button>
+        </div>
+      </div>
+
+      <div id="summary-grid" class="summary-grid"></div>
+      <div id="report-body" class="report-body"></div>
+    </section>
+  </main>
+
+  <footer class="site-footer no-print">
+    <div class="container">
+      <p>העיבוד מתבצע בדפדפן בלבד. לשמירת PDF לחצו על "שמירה כ-PDF" ובחרו "שמור כ-PDF" (Save as PDF) בחלון ההדפסה.</p>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

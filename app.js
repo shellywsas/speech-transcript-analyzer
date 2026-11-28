@@ -1,0 +1,469 @@
+(() => {
+  const form = document.getElementById("analyzer-form");
+  const audioInput = document.getElementById("audio-file");
+  const audioPreview = document.getElementById("audio-preview");
+  const transcriptFileInput = document.getElementById("transcript-file");
+  const transcriptTextInput = document.getElementById("transcript-text");
+  const statusEl = document.getElementById("status-msg");
+  const resultsEl = document.getElementById("results");
+  const reportMetaEl = document.getElementById("report-meta");
+  const summaryGridEl = document.getElementById("summary-grid");
+  const reportBodyEl = document.getElementById("report-body");
+  const pdfBtn = document.getElementById("pdf-btn");
+  const copyBtn = document.getElementById("copy-btn");
+  const demoBtn = document.getElementById("demo-btn");
+
+  let demoAudioBuffer = null;
+  let lastPlainTextReport = "";
+
+  function setStatus(message, isError = false) {
+    if (!message) {
+      statusEl.hidden = true;
+      statusEl.textContent = "";
+      statusEl.classList.remove("is-error");
+      return;
+    }
+    statusEl.hidden = false;
+    statusEl.textContent = message;
+    statusEl.classList.toggle("is-error", isError);
+  }
+
+  function formatTimestamp(seconds) {
+    const total = Math.max(0, Math.round(seconds));
+    const mins = String(Math.floor(total / 60)).padStart(2, "0");
+    const secs = String(total % 60).padStart(2, "0");
+    return `${mins}:${secs}`;
+  }
+
+  function median(values) {
+    if (!values.length) return 0;
+    const sorted = [...values].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 === 0
+      ? (sorted[mid - 1] + sorted[mid]) / 2
+      : sorted[mid];
+  }
+
+  function splitTranscript(text) {
+    const trimmed = text.trim();
+    if (!trimmed) return [];
+    const lines = trimmed
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length > 1) return lines;
+    const sentences = trimmed
+      .split(/(?<=[.!?])\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return sentences.length ? sentences : [trimmed];
+  }
+
+  function estimatePitchHz(frame, sampleRate) {
+    const minLag = Math.floor(sampleRate / 380);
+    const maxLag = Math.floor(sampleRate / 75);
+    if (frame.length <= maxLag) return null;
+
+    let energy = 0;
+    for (let i = 0; i < frame.length; i++) {
+      energy += frame[i] * frame[i];
+    }
+    if (energy < 1e-5) return null;
+
+    let bestLag = -1;
+    let bestCorr = 0;
+    for (let lag = minLag; lag <= maxLag; lag++) {
+      let corr = 0;
+      let normA = 0;
+      let normB = 0;
+      for (let i = 0; i < frame.length - lag; i++) {
+        corr += frame[i] * frame[i + lag];
+        normA += frame[i] * frame[i];
+        normB += frame[i + lag] * frame[i + lag];
+      }
+      const denom = Math.sqrt(normA * normB);
+      const normalized = denom > 0 ? corr / denom : 0;
+      if (normalized > bestCorr) {
+        bestCorr = normalized;
+        bestLag = lag;
+      }
+    }
+    return bestCorr >= 0.45 && bestLag > 0 ? sampleRate / bestLag : null;
+  }
+
+  function analyzeAudioBuffer(audioBuffer) {
+    const sampleRate = audioBuffer.sampleRate;
+    const raw = audioBuffer.getChannelData(0);
+    const totalDuration = audioBuffer.duration;
+
+    const frameSize = Math.floor(sampleRate * 0.03);
+    const hopSize = Math.floor(sampleRate * 0.015);
+    const rmsFrames = [];
+
+    for (let start = 0; start + frameSize <= raw.length; start += hopSize) {
+      let sumSq = 0;
+      for (let i = 0; i < frameSize; i++) {
+        const s = raw[start + i];
+        sumSq += s * s;
+      }
+      rmsFrames.push({
+        time: start / sampleRate,
+        sampleStart: start,
+        rms: Math.sqrt(sumSq / frameSize),
+      });
+    }
+
+    if (!rmsFrames.length) {
+      return { totalDuration, segments: [] };
+    }
+
+    const nonZeroRms = rmsFrames.map((f) => f.rms).filter((r) => r > 1e-5);
+    const medRms = median(nonZeroRms);
+    const threshold = Math.max(0.008, medRms * 0.35);
+
+    const rawIntervals = [];
+    let inSpeech = false;
+    let segStart = 0;
+
+    for (const frame of rmsFrames) {
+      if (frame.rms >= threshold && !inSpeech) {
+        inSpeech = true;
+        segStart = frame.time;
+      } else if (frame.rms < threshold && inSpeech) {
+        inSpeech = false;
+        rawIntervals.push([segStart, frame.time]);
+      }
+    }
+    if (inSpeech) {
+      rawIntervals.push([segStart, totalDuration]);
+    }
+
+    // Merge gaps shorter than 0.25s and drop blips shorter than 0.25s.
+    const merged = [];
+    for (const interval of rawIntervals) {
+      if (!merged.length) {
+        merged.push([...interval]);
+      } else {
+        const prev = merged[merged.length - 1];
+        if (interval[0] - prev[1] < 0.25) {
+          prev[1] = interval[1];
+        } else {
+          merged.push([...interval]);
+        }
+      }
+    }
+    const cleanIntervals = merged.filter(([s, e]) => e - s >= 0.25);
+
+    const segments = [];
+    let prevEnd = 0;
+
+    cleanIntervals.forEach(([startSec, endSec], idx) => {
+      const durationSec = Math.max(0.01, endSec - startSec);
+      const pauseBeforeSec = Math.max(0, startSec - prevEnd);
+      prevEnd = endSec;
+
+      const segFrames = rmsFrames.filter(
+        (f) => f.time >= startSec && f.time <= endSec
+      );
+      const segRms = median(segFrames.map((f) => f.rms));
+
+      // Pitch contour across the segment
+      const pitches = [];
+      const step = Math.max(1, Math.floor(segFrames.length / 18));
+      for (let i = 0; i < segFrames.length; i += step) {
+        const sIdx = segFrames[i].sampleStart;
+        const slice = raw.subarray(sIdx, Math.min(raw.length, sIdx + frameSize * 2));
+        const hz = estimatePitchHz(slice, sampleRate);
+        if (hz) pitches.push(hz);
+      }
+
+      let medianPitchHz = null;
+      let pitchTrend = "יציב";
+      if (pitches.length >= 4) {
+        medianPitchHz = median(pitches);
+        const half = Math.floor(pitches.length / 2);
+        const firstHalf = median(pitches.slice(0, half));
+        const secondHalf = median(pitches.slice(half));
+        const ratio = (secondHalf - firstHalf) / Math.max(firstHalf, 1);
+        if (ratio > 0.08) pitchTrend = "עולה בסוף";
+        else if (ratio < -0.08) pitchTrend = "יורד בסוף";
+      }
+
+      // Estimate syllable rate from local RMS peaks
+      let peaks = 0;
+      const peakFloor = Math.max(threshold, segRms * 0.65);
+      let lastPeakTime = -1;
+      for (let i = 1; i < segFrames.length - 1; i++) {
+        const curr = segFrames[i];
+        if (
+          curr.rms >= peakFloor &&
+          curr.rms > segFrames[i - 1].rms &&
+          curr.rms >= segFrames[i + 1].rms &&
+          curr.time - lastPeakTime >= 0.12
+        ) {
+          peaks++;
+          lastPeakTime = curr.time;
+        }
+      }
+      const syllablesPerSec = peaks / durationSec;
+
+      segments.push({
+        index: idx + 1,
+        startSec,
+        endSec,
+        durationSec,
+        pauseBeforeSec,
+        medianPitchHz,
+        pitchTrend,
+        rmsEnergy: segRms,
+        syllablesPerSec,
+      });
+    });
+
+    return { totalDuration, segments };
+  }
+
+  function describeSegment(seg, globalPitch, globalRms, globalRate) {
+    const toneParts = [];
+    if (seg.medianPitchHz && globalPitch) {
+      const diff = (seg.medianPitchHz - globalPitch) / globalPitch;
+      if (diff > 0.1) toneParts.push("גבוה יחסית");
+      else if (diff < -0.1) toneParts.push("נמוך יחסית");
+      else toneParts.push("רגיל");
+    }
+    toneParts.push(seg.pitchTrend);
+
+    if (seg.rmsEnergy > globalRms * 1.35) toneParts.push("עוצמה מודגשת");
+    else if (seg.rmsEnergy < globalRms * 0.65) toneParts.push("עוצמה חלשה");
+
+    let paceStr;
+    if (seg.syllablesPerSec > Math.max(4.8, globalRate * 1.2)) {
+      paceStr = `מהיר (~${seg.syllablesPerSec.toFixed(1)} הברות/שנ')`;
+    } else if (seg.syllablesPerSec < Math.min(2.4, globalRate * 0.8)) {
+      paceStr = `איטי (~${seg.syllablesPerSec.toFixed(1)} הברות/שנ')`;
+    } else {
+      paceStr = `בינוני (~${seg.syllablesPerSec.toFixed(1)} הברות/שנ')`;
+    }
+
+    const continuityStr =
+      seg.pauseBeforeSec >= 0.5
+        ? `משך ${seg.durationSec.toFixed(1)} שנ', הפסקה של ${seg.pauseBeforeSec.toFixed(1)} שנ' לפני`
+        : `משך ${seg.durationSec.toFixed(1)} שנ' (רציף)`;
+
+    const range = `${formatTimestamp(seg.startSec)}-${formatTimestamp(seg.endSec)}`;
+    return `[${range} | טון: ${toneParts.join(", ")} | קצב: ${paceStr} | התמשכות: ${continuityStr}]`;
+  }
+
+  function mapTranscriptToSegments(lines, segments) {
+    if (!segments.length) return [];
+    if (!lines.length) {
+      return segments.map((seg) => ({ seg, text: `(קטע דיבור ${seg.index})` }));
+    }
+    if (lines.length <= segments.length) {
+      return segments.map((seg, i) => {
+        const lineIdx = Math.min(
+          lines.length - 1,
+          Math.floor((i * lines.length) / segments.length)
+        );
+        return { seg, text: lines[lineIdx] };
+      });
+    }
+    return lines.map((line, i) => {
+      const segIdx = Math.min(
+        segments.length - 1,
+        Math.floor((i * segments.length) / lines.length)
+      );
+      return { seg: segments[segIdx], text: line };
+    });
+  }
+
+  function renderReport(analysis, transcriptText, mode, sourceName) {
+    const { totalDuration, segments } = analysis;
+    if (!segments.length) {
+      setStatus("לא זוהה דיבור ברור בקובץ האודיו.", true);
+      resultsEl.hidden = true;
+      return;
+    }
+
+    const pitches = segments.map((s) => s.medianPitchHz).filter(Boolean);
+    const globalPitch = pitches.length ? median(pitches) : null;
+    const globalRms = median(segments.map((s) => s.rmsEnergy));
+    const globalRate = median(segments.map((s) => s.syllablesPerSec));
+
+    const totalSpeech = segments.reduce((acc, s) => acc + s.durationSec, 0);
+    const speechPct = totalDuration > 0 ? Math.round((totalSpeech / totalDuration) * 100) : 0;
+
+    const today = new Date().toLocaleDateString("he-IL");
+    reportMetaEl.textContent = `קובץ: ${sourceName} | תאריך הפקה: ${today}`;
+
+    summaryGridEl.innerHTML = "";
+    const stats = [
+      ["אורך הקלטה", `${totalDuration.toFixed(1)} שנ'`],
+      ["זמן דיבור נטו", `${totalSpeech.toFixed(1)} שנ' (${speechPct}%)`],
+      ["מקטעי דיבור", `${segments.length}`],
+      ["קצב חציוני", `~${globalRate.toFixed(1)} הברות/שנ'`],
+    ];
+    for (const [label, value] of stats) {
+      const box = document.createElement("div");
+      box.className = "stat-box";
+      const lbl = document.createElement("span");
+      lbl.className = "stat-label";
+      lbl.textContent = label;
+      const val = document.createElement("span");
+      val.className = "stat-value";
+      val.textContent = value;
+      box.append(lbl, val);
+      summaryGridEl.appendChild(box);
+    }
+
+    const lines = splitTranscript(transcriptText);
+    const paired = mapTranscriptToSegments(lines, segments).map((item, idx) => ({
+      index: idx + 1,
+      note: describeSegment(item.seg, globalPitch, globalRms, globalRate),
+      text: item.text,
+    }));
+
+    reportBodyEl.innerHTML = "";
+    const plainLines = [
+      `דוח ניתוח דיבור (${sourceName} - ${today})`,
+      `אורך הקלטה: ${totalDuration.toFixed(1)} שנ' | זמן דיבור נטו: ${totalSpeech.toFixed(1)} שנ' (${speechPct}%) | מקטעים: ${segments.length}`,
+      "",
+    ];
+
+    if (mode === "inline" || mode === "both") {
+      const h3 = document.createElement("h3");
+      h3.className = "report-section-title";
+      h3.textContent = "המלל עם ההערות";
+      reportBodyEl.appendChild(h3);
+      plainLines.push("=== המלל עם ההערות ===");
+
+      for (const item of paired) {
+        const card = document.createElement("div");
+        card.className = "segment-item";
+        const noteEl = document.createElement("div");
+        noteEl.className = "segment-note";
+        noteEl.textContent = item.note;
+        const textEl = document.createElement("p");
+        textEl.className = "segment-text";
+        textEl.textContent = item.text;
+        card.append(noteEl, textEl);
+        reportBodyEl.appendChild(card);
+        plainLines.push(`${item.note}\n${item.text}\n`);
+      }
+    }
+
+    if (mode === "notes" || mode === "both") {
+      const h3 = document.createElement("h3");
+      h3.className = "report-section-title";
+      h3.textContent = "הערות למלל";
+      reportBodyEl.appendChild(h3);
+      plainLines.push("=== הערות למלל ===");
+
+      for (const item of paired) {
+        const card = document.createElement("div");
+        card.className = "segment-item";
+        const textEl = document.createElement("p");
+        textEl.className = "segment-text";
+        textEl.textContent = `${item.index}. "${item.text}"`;
+        const noteEl = document.createElement("div");
+        noteEl.className = "segment-note";
+        noteEl.textContent = item.note;
+        card.append(textEl, noteEl);
+        reportBodyEl.appendChild(card);
+        plainLines.push(`${item.index}. "${item.text}"\n   -> ${item.note}\n`);
+      }
+    }
+
+    lastPlainTextReport = plainLines.join("\n");
+    resultsEl.hidden = false;
+    setStatus("הניתוח הושלם! אפשר ללחוץ על 'שמירה כ-PDF' כדי להפיק קובץ PDF.");
+  }
+
+  audioInput.addEventListener("change", () => {
+    demoAudioBuffer = null;
+    const file = audioInput.files?.[0];
+    if (!file) {
+      audioPreview.hidden = true;
+      audioPreview.removeAttribute("src");
+      return;
+    }
+    audioPreview.src = URL.createObjectURL(file);
+    audioPreview.hidden = false;
+  });
+
+  transcriptFileInput.addEventListener("change", async () => {
+    const file = transcriptFileInput.files?.[0];
+    if (!file) return;
+    transcriptTextInput.value = await file.text();
+  });
+
+  demoBtn.addEventListener("click", async () => {
+    setStatus("מכין דוגמה...");
+    const sr = 16000;
+    const ctx = new OfflineAudioContext(1, sr * 7, sr);
+    const buffer = ctx.createBuffer(1, sr * 7, sr);
+    const data = buffer.getChannelData(0);
+
+    // Synthesize 2 speech-like modulated bursts separated by a 1.3s pause.
+    const bursts = [
+      { start: 0.2, end: 2.6, baseHz: 175, modHz: 4.2, amp: 0.35 },
+      { start: 3.9, end: 6.5, baseHz: 155, modHz: 2.4, amp: 0.28 },
+    ];
+    for (const b of bursts) {
+      const s0 = Math.floor(b.start * sr);
+      const s1 = Math.floor(b.end * sr);
+      for (let i = s0; i < s1; i++) {
+        const t = (i - s0) / sr;
+        const env = 0.5 + 0.5 * Math.sin(2 * Math.PI * b.modHz * t);
+        const hz = b.baseHz + (b === bursts[1] ? t * 18 : 0);
+        data[i] = b.amp * env * Math.sin(2 * Math.PI * hz * t);
+      }
+    }
+
+    demoAudioBuffer = buffer;
+    transcriptTextInput.value =
+      "היוש, יש לי שאלה קטנה לגבי הפרויקט.\nאני לא לגמרי בטוחה אם זה הכיוון הנכון...";
+    audioPreview.hidden = true;
+    const mode = form.querySelector('input[name="mode"]:checked')?.value || "inline";
+    const analysis = analyzeAudioBuffer(demoAudioBuffer);
+    renderReport(analysis, transcriptTextInput.value, mode, "הקלטה לדוגמה");
+  });
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const file = audioInput.files?.[0];
+    if (!file && !demoAudioBuffer) {
+      setStatus("נא לבחור קובץ הקלטה קודם (או ללחוץ על 'טען דוגמה לבדיקה').", true);
+      audioInput.focus();
+      return;
+    }
+
+    try {
+      setStatus("מנתח את ההקלטה...");
+      const mode = form.querySelector('input[name="mode"]:checked')?.value || "inline";
+      let buffer = demoAudioBuffer;
+      let sourceName = "הקלטה לדוגמה";
+      if (file) {
+        const arrayBuf = await file.arrayBuffer();
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        buffer = await audioCtx.decodeAudioData(arrayBuf);
+        await audioCtx.close();
+        sourceName = file.name;
+      }
+      const analysis = analyzeAudioBuffer(buffer);
+      renderReport(analysis, transcriptTextInput.value, mode, sourceName);
+    } catch (err) {
+      setStatus(`שגיאה בפענוח קובץ האודיו: ${err.message}`, true);
+    }
+  });
+
+  pdfBtn.addEventListener("click", () => {
+    window.print();
+  });
+
+  copyBtn.addEventListener("click", async () => {
+    if (!lastPlainTextReport) return;
+    await navigator.clipboard.writeText(lastPlainTextReport);
+    setStatus("הדוח הועתק ללוח!");
+  });
+})();
