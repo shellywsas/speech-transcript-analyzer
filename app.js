@@ -225,34 +225,71 @@
   }
 
   function describeSegment(seg, globalPitch, globalRms, globalRate) {
-    const toneParts = [];
+    const isLoud = seg.rmsEnergy > globalRms * 1.3;
+    const isQuiet = seg.rmsEnergy < globalRms * 0.7;
+
+    let pitchLevel = "normal";
     if (seg.medianPitchHz && globalPitch) {
       const diff = (seg.medianPitchHz - globalPitch) / globalPitch;
-      if (diff > 0.1) toneParts.push("גבוה יחסית");
-      else if (diff < -0.1) toneParts.push("נמוך יחסית");
-      else toneParts.push("רגיל");
+      if (diff > 0.1) pitchLevel = "high";
+      else if (diff < -0.1) pitchLevel = "low";
     }
-    toneParts.push(seg.pitchTrend);
 
-    if (seg.rmsEnergy > globalRms * 1.35) toneParts.push("עוצמה מודגשת");
-    else if (seg.rmsEnergy < globalRms * 0.65) toneParts.push("עוצמה חלשה");
+    const isFast = seg.syllablesPerSec > Math.max(4.6, globalRate * 1.2);
+    const isSlow = seg.syllablesPerSec < Math.min(2.4, globalRate * 0.8);
 
-    let paceStr;
-    if (seg.syllablesPerSec > Math.max(4.8, globalRate * 1.2)) {
-      paceStr = `מהיר (~${seg.syllablesPerSec.toFixed(1)} הברות/שנ')`;
-    } else if (seg.syllablesPerSec < Math.min(2.4, globalRate * 0.8)) {
-      paceStr = `איטי (~${seg.syllablesPerSec.toFixed(1)} הברות/שנ')`;
+    // 1. Human-friendly tone & volume description
+    let toneText = "טון רגיל ונעים";
+    if (isLoud && pitchLevel === "high" && isFast) {
+      toneText = "קול חזק ונרגש (או נסער)";
+    } else if (isLoud && pitchLevel === "low") {
+      toneText = "קול חזק ותקיף";
+    } else if (isLoud) {
+      toneText = "קול חזק וברור";
+    } else if (isQuiet && pitchLevel === "high") {
+      toneText = "קול שקט ועדין";
+    } else if (isQuiet) {
+      toneText = "קול שקט וחלש";
+    } else if (pitchLevel === "high") {
+      toneText = "טון גבוה";
+    } else if (pitchLevel === "low") {
+      toneText = "טון נמוך ורגוע";
+    }
+
+    if (seg.pitchTrend === "עולה בסוף") {
+      toneText += ", טון עולה בסוף (כמו שאלה)";
+    } else if (seg.pitchTrend === "יורד בסוף") {
+      toneText += ", טון יורד בסוף";
+    }
+
+    // 2. Human-friendly pace description
+    let paceText = "קצב רגיל";
+    if (seg.syllablesPerSec > Math.max(5.5, globalRate * 1.4)) {
+      paceText = "דיבור מהיר מאוד";
+    } else if (isFast) {
+      paceText = "דיבור מהיר";
+    } else if (isSlow) {
+      paceText = seg.pauseBeforeSec >= 1.0 ? "דיבור איטי ומהוסס" : "דיבור איטי";
+    }
+
+    // 3. Human-friendly continuity & pauses description
+    const continuityParts = [];
+    if (seg.pauseBeforeSec >= 1.5) {
+      continuityParts.push(`עצירה ארוכה לפני (כ-${Math.round(seg.pauseBeforeSec)} שנ')`);
+    } else if (seg.pauseBeforeSec >= 0.5) {
+      continuityParts.push("הפסקה קצרה לפני");
     } else {
-      paceStr = `בינוני (~${seg.syllablesPerSec.toFixed(1)} הברות/שנ')`;
+      continuityParts.push("דיבור רציף");
     }
 
-    const continuityStr =
-      seg.pauseBeforeSec >= 0.5
-        ? `משך ${seg.durationSec.toFixed(1)} שנ', הפסקה של ${seg.pauseBeforeSec.toFixed(1)} שנ' לפני`
-        : `משך ${seg.durationSec.toFixed(1)} שנ' (רציף)`;
+    if (seg.durationSec >= 6) {
+      continuityParts.push("קטע ארוך");
+    } else if (seg.durationSec < 1.3) {
+      continuityParts.push("מילה או משפט קצר");
+    }
 
-    const range = `${formatTimestamp(seg.startSec)}-${formatTimestamp(seg.endSec)}`;
-    return `[${range} | טון: ${toneParts.join(", ")} | קצב: ${paceStr} | התמשכות: ${continuityStr}]`;
+    const range = `${formatTimestamp(seg.startSec)}–${formatTimestamp(seg.endSec)}`;
+    return `${range}  •  ${toneText}  •  ${paceText}  •  ${continuityParts.join(", ")}`;
   }
 
   function mapTranscriptToSegments(lines, segments) {
@@ -297,12 +334,16 @@
     const today = new Date().toLocaleDateString("he-IL");
     reportMetaEl.textContent = `קובץ: ${sourceName} | תאריך הפקה: ${today}`;
 
+    let overallPace = "קצב רגיל";
+    if (globalRate > 4.6) overallPace = "דיבור מהיר";
+    else if (globalRate < 2.5) overallPace = "דיבור איטי";
+
     summaryGridEl.innerHTML = "";
     const stats = [
-      ["אורך הקלטה", `${totalDuration.toFixed(1)} שנ'`],
-      ["זמן דיבור נטו", `${totalSpeech.toFixed(1)} שנ' (${speechPct}%)`],
-      ["מקטעי דיבור", `${segments.length}`],
-      ["קצב חציוני", `~${globalRate.toFixed(1)} הברות/שנ'`],
+      ["אורך ההקלטה", `${Math.round(totalDuration)} שניות`],
+      ["זמן דיבור", `${Math.round(totalSpeech)} שניות (${speechPct}%)`],
+      ["קטעי דיבור", `${segments.length}`],
+      ["קצב דיבור כללי", overallPace],
     ];
     for (const [label, value] of stats) {
       const box = document.createElement("div");
