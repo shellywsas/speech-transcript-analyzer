@@ -45,19 +45,38 @@
       : sorted[mid];
   }
 
-  function splitTranscript(text) {
+  function splitTranscriptIntoBlocks(text) {
     const trimmed = text.trim();
     if (!trimmed) return [];
-    const lines = trimmed
+
+    // If the user separated paragraphs with blank lines, respect those paragraphs.
+    const paragraphs = trimmed
+      .split(/\r?\n\s*\r?\n/)
+      .map((p) => p.replace(/\s+/g, " ").trim())
+      .filter(Boolean);
+    if (paragraphs.length > 1) return paragraphs;
+
+    // Otherwise split into sentences and group every 2-3 sentences into a natural block.
+    const rawLines = trimmed
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
-    if (lines.length > 1) return lines;
-    const sentences = trimmed
-      .split(/(?<=[.!?])\s+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    return sentences.length ? sentences : [trimmed];
+    const sentences =
+      rawLines.length > 1
+        ? rawLines
+        : trimmed
+            .split(/(?<=[.!?])\s+/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+
+    if (sentences.length <= 2) return sentences;
+
+    const blocks = [];
+    const groupSize = sentences.length >= 6 ? 3 : 2;
+    for (let i = 0; i < sentences.length; i += groupSize) {
+      blocks.push(sentences.slice(i, i + groupSize).join(" "));
+    }
+    return blocks;
   }
 
   function estimatePitchHz(frame, sampleRate) {
@@ -139,21 +158,21 @@
       rawIntervals.push([segStart, totalDuration]);
     }
 
-    // Merge gaps shorter than 0.25s and drop blips shorter than 0.25s.
+    // Merge natural short pauses (< 1.1s) so we analyze full thoughts/turns instead of every 2 seconds.
     const merged = [];
     for (const interval of rawIntervals) {
       if (!merged.length) {
         merged.push([...interval]);
       } else {
         const prev = merged[merged.length - 1];
-        if (interval[0] - prev[1] < 0.25) {
+        if (interval[0] - prev[1] < 1.1) {
           prev[1] = interval[1];
         } else {
           merged.push([...interval]);
         }
       }
     }
-    const cleanIntervals = merged.filter(([s, e]) => e - s >= 0.25);
+    const cleanIntervals = merged.filter(([s, e]) => e - s >= 0.4);
 
     const segments = [];
     let prevEnd = 0;
@@ -274,22 +293,19 @@
 
     // 3. Human-friendly continuity & pauses description
     const continuityParts = [];
-    if (seg.pauseBeforeSec >= 1.5) {
-      continuityParts.push(`עצירה ארוכה לפני (כ-${Math.round(seg.pauseBeforeSec)} שנ')`);
-    } else if (seg.pauseBeforeSec >= 0.5) {
-      continuityParts.push("הפסקה קצרה לפני");
+    if (seg.pauseBeforeSec >= 1.8) {
+      continuityParts.push("עצירה מורגשת לפני הקטע");
+    } else if (seg.pauseBeforeSec >= 1.1) {
+      continuityParts.push("הפסקה קצרה לפני הקטע");
     } else {
       continuityParts.push("דיבור רציף");
     }
 
-    if (seg.durationSec >= 6) {
-      continuityParts.push("קטע ארוך");
-    } else if (seg.durationSec < 1.3) {
-      continuityParts.push("מילה או משפט קצר");
+    if (seg.durationSec >= 10) {
+      continuityParts.push("קטע דיבור ארוך");
     }
 
-    const range = `${formatTimestamp(seg.startSec)}–${formatTimestamp(seg.endSec)}`;
-    return `${range}  •  ${toneText}  •  ${paceText}  •  ${continuityParts.join(", ")}`;
+    return `${toneText} • ${paceText} • ${continuityParts.join(", ")}`;
   }
 
   function mapTranscriptToSegments(lines, segments) {
@@ -358,7 +374,7 @@
       summaryGridEl.appendChild(box);
     }
 
-    const lines = splitTranscript(transcriptText);
+    const lines = splitTranscriptIntoBlocks(transcriptText);
     const paired = mapTranscriptToSegments(lines, segments).map((item, idx) => ({
       index: idx + 1,
       note: describeSegment(item.seg, globalPitch, globalRms, globalRate),
@@ -368,7 +384,7 @@
     reportBodyEl.innerHTML = "";
     const plainLines = [
       `דוח ניתוח דיבור (${sourceName} - ${today})`,
-      `אורך הקלטה: ${totalDuration.toFixed(1)} שנ' | זמן דיבור נטו: ${totalSpeech.toFixed(1)} שנ' (${speechPct}%) | מקטעים: ${segments.length}`,
+      `אורך הקלטה: ${Math.round(totalDuration)} שניות | זמן דיבור: ${Math.round(totalSpeech)} שניות (${speechPct}%) | קצב כללי: ${overallPace}`,
       "",
     ];
 
@@ -382,15 +398,15 @@
       for (const item of paired) {
         const card = document.createElement("div");
         card.className = "segment-item";
-        const noteEl = document.createElement("div");
-        noteEl.className = "segment-note";
-        noteEl.textContent = item.note;
         const textEl = document.createElement("p");
         textEl.className = "segment-text";
         textEl.textContent = item.text;
-        card.append(noteEl, textEl);
+        const noteEl = document.createElement("div");
+        noteEl.className = "segment-note";
+        noteEl.textContent = `איך זה נשמע: ${item.note}`;
+        card.append(textEl, noteEl);
         reportBodyEl.appendChild(card);
-        plainLines.push(`${item.note}\n${item.text}\n`);
+        plainLines.push(`${item.text}\n[איך זה נשמע: ${item.note}]\n`);
       }
     }
 
@@ -406,13 +422,13 @@
         card.className = "segment-item";
         const textEl = document.createElement("p");
         textEl.className = "segment-text";
-        textEl.textContent = `${item.index}. "${item.text}"`;
+        textEl.textContent = `${item.index}. לגבי המשפטים: "${item.text}"`;
         const noteEl = document.createElement("div");
         noteEl.className = "segment-note";
-        noteEl.textContent = item.note;
+        noteEl.textContent = `איך זה נשמע: ${item.note}`;
         card.append(textEl, noteEl);
         reportBodyEl.appendChild(card);
-        plainLines.push(`${item.index}. "${item.text}"\n   -> ${item.note}\n`);
+        plainLines.push(`${item.index}. לגבי המשפטים: "${item.text}"\n   -> איך זה נשמע: ${item.note}\n`);
       }
     }
 
