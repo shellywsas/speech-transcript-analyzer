@@ -113,9 +113,12 @@ textarea {
   min-height: 120px;
 }
 
-audio {
+audio,
+video {
   margin-block-start: 0.5rem;
   width: 100%;
+  max-height: 260px;
+  border-radius: 8px;
 }
 
 .radio-group {

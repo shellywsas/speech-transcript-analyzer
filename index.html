@@ -25,10 +25,18 @@
 
       <form id="analyzer-form" novalidate>
         <div class="field">
-          <label for="audio-file">קובץ הקלטה (MP3, WAV, OGG, M4A): <span aria-hidden="true">*</span></label>
-          <input type="file" id="audio-file" name="audioFile" accept="audio/*" required aria-describedby="audio-help">
-          <span id="audio-help" class="hint">הקובץ מעובד מקומית בדפדפן ואינו נשלח לשום שרת.</span>
+          <label for="audio-file">קובץ הקלטה או סרטון (אודיו / וידאו): <span aria-hidden="true">*</span></label>
+          <input
+            type="file"
+            id="audio-file"
+            name="audioFile"
+            accept="audio/*,video/*,.mp3,.wav,.ogg,.m4a,.aac,.flac,.opus,.mp4,.mov,.webm,.mkv,.avi"
+            required
+            aria-describedby="audio-help"
+          >
+          <span id="audio-help" class="hint">אפשר להעלות כל קובץ אודיו או וידאו עם סאונד (MP3, WAV, OGG, M4A, MP4, MOV, WebM ועוד). הקובץ מעובד מקומית בדפדפן ואינו נשלח לשום שרת.</span>
           <audio id="audio-preview" controls hidden></audio>
+          <video id="video-preview" controls playsinline hidden></video>
         </div>
 
         <div class="field">

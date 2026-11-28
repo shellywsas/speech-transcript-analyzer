@@ -2,6 +2,7 @@
   const form = document.getElementById("analyzer-form");
   const audioInput = document.getElementById("audio-file");
   const audioPreview = document.getElementById("audio-preview");
+  const videoPreview = document.getElementById("video-preview");
   const transcriptFileInput = document.getElementById("transcript-file");
   const transcriptTextInput = document.getElementById("transcript-text");
   const statusEl = document.getElementById("status-msg");
@@ -379,16 +380,37 @@
     setStatus("הניתוח הושלם! אפשר ללחוץ על 'שמירה כ-PDF' כדי להפיק קובץ PDF.");
   }
 
+  function clearPreviews() {
+    audioPreview.hidden = true;
+    audioPreview.removeAttribute("src");
+    videoPreview.hidden = true;
+    videoPreview.removeAttribute("src");
+  }
+
   audioInput.addEventListener("change", () => {
     demoAudioBuffer = null;
+    clearPreviews();
     const file = audioInput.files?.[0];
-    if (!file) {
-      audioPreview.hidden = true;
-      audioPreview.removeAttribute("src");
+    if (!file) return;
+
+    if (file.type.startsWith("image/")) {
+      setStatus("נבחר קובץ תמונה — נא לבחור קובץ הקלטה או סרטון שיש בו סאונד.", true);
+      audioInput.value = "";
       return;
     }
-    audioPreview.src = URL.createObjectURL(file);
-    audioPreview.hidden = false;
+
+    setStatus("");
+    const url = URL.createObjectURL(file);
+    const isVideo =
+      file.type.startsWith("video/") ||
+      /\.(mp4|mov|webm|mkv|avi|m4v)$/i.test(file.name);
+    if (isVideo) {
+      videoPreview.src = url;
+      videoPreview.hidden = false;
+    } else {
+      audioPreview.src = url;
+      audioPreview.hidden = false;
+    }
   });
 
   transcriptFileInput.addEventListener("change", async () => {
@@ -423,7 +445,7 @@
     demoAudioBuffer = buffer;
     transcriptTextInput.value =
       "היוש, יש לי שאלה קטנה לגבי הפרויקט.\nאני לא לגמרי בטוחה אם זה הכיוון הנכון...";
-    audioPreview.hidden = true;
+    clearPreviews();
     const mode = form.querySelector('input[name="mode"]:checked')?.value || "inline";
     const analysis = analyzeAudioBuffer(demoAudioBuffer);
     renderReport(analysis, transcriptTextInput.value, mode, "הקלטה לדוגמה");
@@ -444,16 +466,26 @@
       let buffer = demoAudioBuffer;
       let sourceName = "הקלטה לדוגמה";
       if (file) {
+        if (file.type.startsWith("image/")) {
+          setStatus("קובץ תמונה אינו מכיל סאונד. נא לבחור קובץ אודיו או וידאו.", true);
+          return;
+        }
         const arrayBuf = await file.arrayBuffer();
         const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        buffer = await audioCtx.decodeAudioData(arrayBuf);
-        await audioCtx.close();
+        try {
+          buffer = await audioCtx.decodeAudioData(arrayBuf);
+        } finally {
+          await audioCtx.close();
+        }
         sourceName = file.name;
       }
       const analysis = analyzeAudioBuffer(buffer);
       renderReport(analysis, transcriptTextInput.value, mode, sourceName);
     } catch (err) {
-      setStatus(`שגיאה בפענוח קובץ האודיו: ${err.message}`, true);
+      setStatus(
+        `לא הצלחנו לחלץ סאונד מהקובץ (${err.message}). אם זה סרטון בפורמט מיוחד, נסו להמיר ל-MP4 או MP3.`,
+        true
+      );
     }
   });
 
