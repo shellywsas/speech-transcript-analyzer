@@ -111,7 +111,81 @@
     return bestCorr >= 0.45 && bestLag > 0 ? sampleRate / bestLag : null;
   }
 
-  function analyzeAudioBuffer(audioBuffer) {
+  function measureWindow(raw, sampleRate, rmsFrames, threshold, startSec, endSec, prevEndSec) {
+    const segFrames = rmsFrames.filter(
+      (f) => f.time >= startSec && f.time <= endSec
+    );
+    const activeFrames = segFrames.filter((f) => f.rms >= threshold);
+    const usedFrames = activeFrames.length >= 3 ? activeFrames : segFrames;
+    const segRms = median(usedFrames.map((f) => f.rms));
+
+    const frameSize = Math.floor(sampleRate * 0.03);
+    const pitches = [];
+    const step = Math.max(1, Math.floor(usedFrames.length / 24));
+    for (let i = 0; i < usedFrames.length; i += step) {
+      const sIdx = usedFrames[i].sampleStart;
+      const slice = raw.subarray(sIdx, Math.min(raw.length, sIdx + frameSize * 2));
+      const hz = estimatePitchHz(slice, sampleRate);
+      if (hz) pitches.push(hz);
+    }
+
+    let medianPitchHz = null;
+    let pitchTrend = "יציב";
+    if (pitches.length >= 4) {
+      medianPitchHz = median(pitches);
+      const half = Math.floor(pitches.length / 2);
+      const firstHalf = median(pitches.slice(0, half));
+      const secondHalf = median(pitches.slice(half));
+      const ratio = (secondHalf - firstHalf) / Math.max(firstHalf, 1);
+      if (ratio > 0.08) pitchTrend = "עולה בסוף";
+      else if (ratio < -0.08) pitchTrend = "יורד בסוף";
+    }
+
+    // Count syllable-like energy peaks only on active speech frames
+    let peaks = 0;
+    const peakFloor = Math.max(threshold, segRms * 0.65);
+    let lastPeakTime = -1;
+    for (let i = 1; i < segFrames.length - 1; i++) {
+      const curr = segFrames[i];
+      if (
+        curr.rms >= peakFloor &&
+        curr.rms > segFrames[i - 1].rms &&
+        curr.rms >= segFrames[i + 1].rms &&
+        curr.time - lastPeakTime >= 0.12
+      ) {
+        peaks++;
+        lastPeakTime = curr.time;
+      }
+    }
+
+    const activeDuration = Math.max(0.4, activeFrames.length * 0.015);
+    const syllablesPerSec = peaks / activeDuration;
+
+    // Detect if there was a noticeable silent pause at the start of this block
+    let pauseBeforeSec = Math.max(0, startSec - prevEndSec);
+    if (segFrames.length) {
+      const firstActiveIdx = segFrames.findIndex((f) => f.rms >= threshold);
+      if (firstActiveIdx > 0) {
+        pauseBeforeSec = Math.max(
+          pauseBeforeSec,
+          segFrames[firstActiveIdx].time - startSec
+        );
+      }
+    }
+
+    return {
+      startSec,
+      endSec,
+      durationSec: Math.max(0.1, endSec - startSec),
+      pauseBeforeSec,
+      medianPitchHz,
+      pitchTrend,
+      rmsEnergy: segRms,
+      syllablesPerSec,
+    };
+  }
+
+  function analyzeAudioBuffer(audioBuffer, transcriptBlocks = []) {
     const sampleRate = audioBuffer.sampleRate;
     const raw = audioBuffer.getChannelData(0);
     const totalDuration = audioBuffer.duration;
@@ -134,13 +208,57 @@
     }
 
     if (!rmsFrames.length) {
-      return { totalDuration, segments: [] };
+      return { totalDuration, totalSpeech: 0, segments: [] };
     }
 
     const nonZeroRms = rmsFrames.map((f) => f.rms).filter((r) => r > 1e-5);
     const medRms = median(nonZeroRms);
     const threshold = Math.max(0.008, medRms * 0.35);
 
+    const activeFramesCount = rmsFrames.filter((f) => f.rms >= threshold).length;
+    const totalSpeech = Math.min(totalDuration, activeFramesCount * 0.015);
+
+    // Find overall speech span [speechStart, speechEnd]
+    const firstActive = rmsFrames.find((f) => f.rms >= threshold);
+    const lastActive = [...rmsFrames].reverse().find((f) => f.rms >= threshold);
+    if (!firstActive || !lastActive) {
+      return { totalDuration, totalSpeech: 0, segments: [] };
+    }
+
+    // If the user provided transcript blocks, create EXACTLY ONE analysis per block
+    // weighted by each block's character length (never duplicating sentences).
+    if (transcriptBlocks.length > 0) {
+      const weights = transcriptBlocks.map((b) =>
+        Math.max(1, b.replace(/\s+/g, "").length)
+      );
+      const totalWeight = weights.reduce((a, b) => a + b, 0);
+      const spanStart = firstActive.time;
+      const spanEnd = Math.min(totalDuration, lastActive.time + 0.03);
+      const spanDur = Math.max(0.5, spanEnd - spanStart);
+
+      const segments = [];
+      let cursor = spanStart;
+      let prevEnd = spanStart;
+      transcriptBlocks.forEach((blockText, idx) => {
+        const blockDur = (weights[idx] / totalWeight) * spanDur;
+        const blockEnd = idx === transcriptBlocks.length - 1 ? spanEnd : cursor + blockDur;
+        const measured = measureWindow(
+          raw,
+          sampleRate,
+          rmsFrames,
+          threshold,
+          cursor,
+          blockEnd,
+          prevEnd
+        );
+        segments.push({ index: idx + 1, text: blockText, ...measured });
+        prevEnd = blockEnd;
+        cursor = blockEnd;
+      });
+      return { totalDuration, totalSpeech, segments };
+    }
+
+    // No transcript provided: detect natural speaking turns (merge pauses < 1.3s and short chunks < 3.5s)
     const rawIntervals = [];
     let inSpeech = false;
     let segStart = 0;
@@ -158,14 +276,13 @@
       rawIntervals.push([segStart, totalDuration]);
     }
 
-    // Merge natural short pauses (< 1.1s) so we analyze full thoughts/turns instead of every 2 seconds.
     const merged = [];
     for (const interval of rawIntervals) {
       if (!merged.length) {
         merged.push([...interval]);
       } else {
         const prev = merged[merged.length - 1];
-        if (interval[0] - prev[1] < 1.1) {
+        if (interval[0] - prev[1] < 1.3 || prev[1] - prev[0] < 3.5) {
           prev[1] = interval[1];
         } else {
           merged.push([...interval]);
@@ -176,71 +293,21 @@
 
     const segments = [];
     let prevEnd = 0;
-
     cleanIntervals.forEach(([startSec, endSec], idx) => {
-      const durationSec = Math.max(0.01, endSec - startSec);
-      const pauseBeforeSec = Math.max(0, startSec - prevEnd);
-      prevEnd = endSec;
-
-      const segFrames = rmsFrames.filter(
-        (f) => f.time >= startSec && f.time <= endSec
-      );
-      const segRms = median(segFrames.map((f) => f.rms));
-
-      // Pitch contour across the segment
-      const pitches = [];
-      const step = Math.max(1, Math.floor(segFrames.length / 18));
-      for (let i = 0; i < segFrames.length; i += step) {
-        const sIdx = segFrames[i].sampleStart;
-        const slice = raw.subarray(sIdx, Math.min(raw.length, sIdx + frameSize * 2));
-        const hz = estimatePitchHz(slice, sampleRate);
-        if (hz) pitches.push(hz);
-      }
-
-      let medianPitchHz = null;
-      let pitchTrend = "יציב";
-      if (pitches.length >= 4) {
-        medianPitchHz = median(pitches);
-        const half = Math.floor(pitches.length / 2);
-        const firstHalf = median(pitches.slice(0, half));
-        const secondHalf = median(pitches.slice(half));
-        const ratio = (secondHalf - firstHalf) / Math.max(firstHalf, 1);
-        if (ratio > 0.08) pitchTrend = "עולה בסוף";
-        else if (ratio < -0.08) pitchTrend = "יורד בסוף";
-      }
-
-      // Estimate syllable rate from local RMS peaks
-      let peaks = 0;
-      const peakFloor = Math.max(threshold, segRms * 0.65);
-      let lastPeakTime = -1;
-      for (let i = 1; i < segFrames.length - 1; i++) {
-        const curr = segFrames[i];
-        if (
-          curr.rms >= peakFloor &&
-          curr.rms > segFrames[i - 1].rms &&
-          curr.rms >= segFrames[i + 1].rms &&
-          curr.time - lastPeakTime >= 0.12
-        ) {
-          peaks++;
-          lastPeakTime = curr.time;
-        }
-      }
-      const syllablesPerSec = peaks / durationSec;
-
-      segments.push({
-        index: idx + 1,
+      const measured = measureWindow(
+        raw,
+        sampleRate,
+        rmsFrames,
+        threshold,
         startSec,
         endSec,
-        durationSec,
-        pauseBeforeSec,
-        medianPitchHz,
-        pitchTrend,
-        rmsEnergy: segRms,
-        syllablesPerSec,
-      });
+        prevEnd
+      );
+      segments.push({ index: idx + 1, text: `(קטע דיבור ${idx + 1})`, ...measured });
+      prevEnd = endSec;
     });
 
-    return { totalDuration, segments };
+    return { totalDuration, totalSpeech, segments };
   }
 
   function describeSegment(seg, globalPitch, globalRms, globalRate) {
@@ -308,31 +375,8 @@
     return `${toneText} • ${paceText} • ${continuityParts.join(", ")}`;
   }
 
-  function mapTranscriptToSegments(lines, segments) {
-    if (!segments.length) return [];
-    if (!lines.length) {
-      return segments.map((seg) => ({ seg, text: `(קטע דיבור ${seg.index})` }));
-    }
-    if (lines.length <= segments.length) {
-      return segments.map((seg, i) => {
-        const lineIdx = Math.min(
-          lines.length - 1,
-          Math.floor((i * lines.length) / segments.length)
-        );
-        return { seg, text: lines[lineIdx] };
-      });
-    }
-    return lines.map((line, i) => {
-      const segIdx = Math.min(
-        segments.length - 1,
-        Math.floor((i * segments.length) / lines.length)
-      );
-      return { seg: segments[segIdx], text: line };
-    });
-  }
-
-  function renderReport(analysis, transcriptText, mode, sourceName) {
-    const { totalDuration, segments } = analysis;
+  function renderReport(analysis, mode, sourceName) {
+    const { totalDuration, totalSpeech, segments } = analysis;
     if (!segments.length) {
       setStatus("לא זוהה דיבור ברור בקובץ האודיו.", true);
       resultsEl.hidden = true;
@@ -344,7 +388,6 @@
     const globalRms = median(segments.map((s) => s.rmsEnergy));
     const globalRate = median(segments.map((s) => s.syllablesPerSec));
 
-    const totalSpeech = segments.reduce((acc, s) => acc + s.durationSec, 0);
     const speechPct = totalDuration > 0 ? Math.round((totalSpeech / totalDuration) * 100) : 0;
 
     const today = new Date().toLocaleDateString("he-IL");
@@ -358,7 +401,7 @@
     const stats = [
       ["אורך ההקלטה", `${Math.round(totalDuration)} שניות`],
       ["זמן דיבור", `${Math.round(totalSpeech)} שניות (${speechPct}%)`],
-      ["קטעי דיבור", `${segments.length}`],
+      ["חלקים שנותחו", `${segments.length}`],
       ["קצב דיבור כללי", overallPace],
     ];
     for (const [label, value] of stats) {
@@ -374,11 +417,10 @@
       summaryGridEl.appendChild(box);
     }
 
-    const lines = splitTranscriptIntoBlocks(transcriptText);
-    const paired = mapTranscriptToSegments(lines, segments).map((item, idx) => ({
-      index: idx + 1,
-      note: describeSegment(item.seg, globalPitch, globalRms, globalRate),
-      text: item.text,
+    const paired = segments.map((seg) => ({
+      index: seg.index,
+      note: describeSegment(seg, globalPitch, globalRms, globalRate),
+      text: seg.text,
     }));
 
     reportBodyEl.innerHTML = "";
@@ -504,8 +546,9 @@
       "היוש, יש לי שאלה קטנה לגבי הפרויקט.\nאני לא לגמרי בטוחה אם זה הכיוון הנכון...";
     clearPreviews();
     const mode = form.querySelector('input[name="mode"]:checked')?.value || "inline";
-    const analysis = analyzeAudioBuffer(demoAudioBuffer);
-    renderReport(analysis, transcriptTextInput.value, mode, "הקלטה לדוגמה");
+    const blocks = splitTranscriptIntoBlocks(transcriptTextInput.value);
+    const analysis = analyzeAudioBuffer(demoAudioBuffer, blocks);
+    renderReport(analysis, mode, "הקלטה לדוגמה");
   });
 
   form.addEventListener("submit", async (e) => {
@@ -536,8 +579,9 @@
         }
         sourceName = file.name;
       }
-      const analysis = analyzeAudioBuffer(buffer);
-      renderReport(analysis, transcriptTextInput.value, mode, sourceName);
+      const blocks = splitTranscriptIntoBlocks(transcriptTextInput.value);
+      const analysis = analyzeAudioBuffer(buffer, blocks);
+      renderReport(analysis, mode, sourceName);
     } catch (err) {
       setStatus(
         `לא הצלחנו לחלץ סאונד מהקובץ (${err.message}). אם זה סרטון בפורמט מיוחד, נסו להמיר ל-MP4 או MP3.`,
