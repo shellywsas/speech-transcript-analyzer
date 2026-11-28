@@ -111,7 +111,13 @@
     return bestCorr >= 0.45 && bestLag > 0 ? sampleRate / bestLag : null;
   }
 
-  function measureWindow(raw, sampleRate, rmsFrames, threshold, startSec, endSec, prevEndSec) {
+  function countWords(text) {
+    const cleaned = text.trim();
+    if (!cleaned) return 0;
+    return cleaned.split(/\s+/).filter(Boolean).length;
+  }
+
+  function measureWindow(raw, sampleRate, rmsFrames, threshold, startSec, endSec, prevEndSec, blockText = "") {
     const segFrames = rmsFrames.filter(
       (f) => f.time >= startSec && f.time <= endSec
     );
@@ -141,9 +147,9 @@
       else if (ratio < -0.08) pitchTrend = "יורד בסוף";
     }
 
-    // Count syllable-like energy peaks only on active speech frames
+    // Sharper syllable-peak detection on active speech frames (10ms hop, 80ms min gap)
     let peaks = 0;
-    const peakFloor = Math.max(threshold, segRms * 0.65);
+    const peakFloor = Math.max(threshold, segRms * 0.45);
     let lastPeakTime = -1;
     for (let i = 1; i < segFrames.length - 1; i++) {
       const curr = segFrames[i];
@@ -151,15 +157,22 @@
         curr.rms >= peakFloor &&
         curr.rms > segFrames[i - 1].rms &&
         curr.rms >= segFrames[i + 1].rms &&
-        curr.time - lastPeakTime >= 0.12
+        curr.time - lastPeakTime >= 0.08
       ) {
         peaks++;
         lastPeakTime = curr.time;
       }
     }
 
-    const activeDuration = Math.max(0.4, activeFrames.length * 0.015);
-    const syllablesPerSec = peaks / activeDuration;
+    const hopSec = 0.01;
+    const activeDuration = Math.max(0.35, activeFrames.length * hopSec);
+    const audioSyllablesPerSec = peaks / activeDuration;
+
+    // If transcript text is available, words/sec is a far more reliable pace signal
+    const wordCount = countWords(blockText);
+    const wordsPerSec = wordCount > 0 ? wordCount / activeDuration : null;
+    const syllablesPerSec =
+      wordsPerSec !== null ? Math.max(audioSyllablesPerSec, wordsPerSec * 2.1) : audioSyllablesPerSec;
 
     // Detect if there was a noticeable silent pause at the start of this block
     let pauseBeforeSec = Math.max(0, startSec - prevEndSec);
@@ -182,6 +195,7 @@
       pitchTrend,
       rmsEnergy: segRms,
       syllablesPerSec,
+      wordsPerSec,
     };
   }
 
@@ -190,8 +204,8 @@
     const raw = audioBuffer.getChannelData(0);
     const totalDuration = audioBuffer.duration;
 
-    const frameSize = Math.floor(sampleRate * 0.03);
-    const hopSize = Math.floor(sampleRate * 0.015);
+    const frameSize = Math.floor(sampleRate * 0.02);
+    const hopSize = Math.floor(sampleRate * 0.01);
     const rmsFrames = [];
 
     for (let start = 0; start + frameSize <= raw.length; start += hopSize) {
@@ -213,10 +227,10 @@
 
     const nonZeroRms = rmsFrames.map((f) => f.rms).filter((r) => r > 1e-5);
     const medRms = median(nonZeroRms);
-    const threshold = Math.max(0.008, medRms * 0.35);
+    const threshold = Math.max(0.008, medRms * 0.3);
 
     const activeFramesCount = rmsFrames.filter((f) => f.rms >= threshold).length;
-    const totalSpeech = Math.min(totalDuration, activeFramesCount * 0.015);
+    const totalSpeech = Math.min(totalDuration, activeFramesCount * 0.01);
 
     // Find overall speech span [speechStart, speechEnd]
     const firstActive = rmsFrames.find((f) => f.rms >= threshold);
@@ -249,7 +263,8 @@
           threshold,
           cursor,
           blockEnd,
-          prevEnd
+          prevEnd,
+          blockText
         );
         segments.push({ index: idx + 1, text: blockText, ...measured });
         prevEnd = blockEnd;
@@ -328,8 +343,16 @@
       }
     }
 
-    const isFast = seg.syllablesPerSec > Math.max(4.4, globalRate * 1.18);
-    const isSlow = seg.syllablesPerSec < Math.min(2.4, globalRate * 0.8);
+    const isVeryFast =
+      (seg.wordsPerSec !== null && seg.wordsPerSec >= 3.6) ||
+      seg.syllablesPerSec >= 5.2;
+    const isFast =
+      isVeryFast ||
+      (seg.wordsPerSec !== null && seg.wordsPerSec >= 2.75) ||
+      seg.syllablesPerSec >= Math.min(4.2, Math.max(3.8, globalRate * 1.15));
+    const isSlow =
+      (seg.wordsPerSec !== null && seg.wordsPerSec <= 1.5) ||
+      seg.syllablesPerSec <= Math.min(2.4, globalRate * 0.8);
 
     // 1. Human-friendly tone & volume description
     let toneText = "טון רגיל ונעים";
@@ -361,7 +384,7 @@
 
     // 2. Human-friendly pace description
     let paceText = "קצב רגיל";
-    if (seg.syllablesPerSec > Math.max(5.5, globalRate * 1.4)) {
+    if (isVeryFast) {
       paceText = "דיבור מהיר מאוד";
     } else if (isFast) {
       paceText = "דיבור מהיר";
@@ -405,8 +428,9 @@
     reportMetaEl.textContent = `קובץ: ${sourceName} | תאריך הפקה: ${today}`;
 
     let overallPace = "קצב רגיל";
-    if (globalRate > 4.4) overallPace = "דיבור מהיר";
-    else if (globalRate < 2.5) overallPace = "דיבור איטי";
+    if (globalRate >= 5.2) overallPace = "דיבור מהיר מאוד";
+    else if (globalRate >= 4.0) overallPace = "דיבור מהיר";
+    else if (globalRate <= 2.4) overallPace = "דיבור איטי";
 
     let overallTone = "רגיל";
     if (globalPitch && globalPitch >= 285) overallTone = "גבוה מאוד";
