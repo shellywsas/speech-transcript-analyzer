@@ -80,8 +80,8 @@
   }
 
   function estimatePitchHz(frame, sampleRate) {
-    const minLag = Math.floor(sampleRate / 380);
-    const maxLag = Math.floor(sampleRate / 75);
+    const minLag = Math.floor(sampleRate / 500);
+    const maxLag = Math.floor(sampleRate / 70);
     if (frame.length <= maxLag) return null;
 
     let energy = 0;
@@ -315,24 +315,35 @@
     const isQuiet = seg.rmsEnergy < globalRms * 0.7;
 
     let pitchLevel = "normal";
-    if (seg.medianPitchHz && globalPitch) {
-      const diff = (seg.medianPitchHz - globalPitch) / globalPitch;
-      if (diff > 0.1) pitchLevel = "high";
-      else if (diff < -0.1) pitchLevel = "low";
+    if (seg.medianPitchHz) {
+      const relDiff = globalPitch
+        ? (seg.medianPitchHz - globalPitch) / globalPitch
+        : 0;
+      if (seg.medianPitchHz >= 285 || relDiff > 0.14) {
+        pitchLevel = "very_high";
+      } else if (seg.medianPitchHz >= 235 || relDiff > 0.08) {
+        pitchLevel = "high";
+      } else if (seg.medianPitchHz <= 115 || relDiff < -0.10) {
+        pitchLevel = "low";
+      }
     }
 
-    const isFast = seg.syllablesPerSec > Math.max(4.6, globalRate * 1.2);
+    const isFast = seg.syllablesPerSec > Math.max(4.4, globalRate * 1.18);
     const isSlow = seg.syllablesPerSec < Math.min(2.4, globalRate * 0.8);
 
     // 1. Human-friendly tone & volume description
     let toneText = "טון רגיל ונעים";
-    if (isLoud && pitchLevel === "high" && isFast) {
+    if (pitchLevel === "very_high" && isLoud) {
+      toneText = "קול גבוה מאוד וחזק (נרגש או נסער)";
+    } else if (pitchLevel === "very_high") {
+      toneText = "טון גבוה מאוד";
+    } else if (isLoud && pitchLevel === "high" && isFast) {
       toneText = "קול חזק ונרגש (או נסער)";
     } else if (isLoud && pitchLevel === "low") {
       toneText = "קול חזק ותקיף";
     } else if (isLoud) {
       toneText = "קול חזק וברור";
-    } else if (isQuiet && pitchLevel === "high") {
+    } else if (isQuiet && (pitchLevel === "high" || pitchLevel === "very_high")) {
       toneText = "קול שקט ועדין";
     } else if (isQuiet) {
       toneText = "קול שקט וחלש";
@@ -394,14 +405,19 @@
     reportMetaEl.textContent = `קובץ: ${sourceName} | תאריך הפקה: ${today}`;
 
     let overallPace = "קצב רגיל";
-    if (globalRate > 4.6) overallPace = "דיבור מהיר";
+    if (globalRate > 4.4) overallPace = "דיבור מהיר";
     else if (globalRate < 2.5) overallPace = "דיבור איטי";
+
+    let overallTone = "רגיל";
+    if (globalPitch && globalPitch >= 285) overallTone = "גבוה מאוד";
+    else if (globalPitch && globalPitch >= 235) overallTone = "גבוה";
+    else if (globalPitch && globalPitch <= 115) overallTone = "נמוך";
 
     summaryGridEl.innerHTML = "";
     const stats = [
       ["אורך ההקלטה", `${Math.round(totalDuration)} שניות`],
       ["זמן דיבור", `${Math.round(totalSpeech)} שניות (${speechPct}%)`],
-      ["חלקים שנותחו", `${segments.length}`],
+      ["טון כללי", overallTone],
       ["קצב דיבור כללי", overallPace],
     ];
     for (const [label, value] of stats) {
